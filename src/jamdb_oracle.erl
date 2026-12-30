@@ -52,8 +52,8 @@ handle_call({sql_query, Query, Tout}, _From, State) ->
         {error, Type, Reason, State2} ->
             {reply, {error, Type, Reason}, State2}
     catch
-        error:_Reason ->
-            {stop, normal, State}
+        error:Reason:Stacktrace ->
+            {stop, normal, {error, local, {Reason, Stacktrace}}, State}
     end;
 handle_call(stop, _From, State) ->
     try jamdb_oracle_conn:disconnect(State, 1) of
