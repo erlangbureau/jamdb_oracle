@@ -51,7 +51,8 @@ connect(Opts, Tout) ->
     Pass        = proplists:get_value(password, Opts),
     NewPass     = proplists:get_value(newpassword, Opts, []),
     EnvOpts     = proplists:delete(password, proplists:delete(newpassword, Opts)),
-    Passwd = spawn(fun() -> loop({Pass, NewPass}) end),
+    LoopOwner   = self(),
+    Passwd      = spawn(fun() -> loop(LoopOwner, {Pass, NewPass}) end),
     case gen_tcp:connect(Host, Port, SockOpts, Tout) of
         {ok, Socket} ->
             {ok, Socket2} = sock_connect(Socket, SslOpts, Tout),
@@ -124,8 +125,19 @@ sql_query(#oraclient{conn_state=connected, timeouts={_Tout, ReadTout}} = State, 
         _ -> {ok, undefined, State}
     end.
 
-loop(Values) ->
-    receive {get, From} -> From ! Values, loop(Values); {set, Values2} -> loop(Values2) end.
+loop(Owner, Values) ->
+    Ref = erlang:monitor(process, Owner),
+    loop(Owner, Ref, Values).
+
+loop(Owner, Ref, Values) ->
+    receive
+        {'DOWN', Ref, process, Owner, _Info} ->
+            ok;
+        {get, From} ->
+            From ! Values, loop(Owner, Ref, Values);
+        {set, Values2} ->
+            loop(Owner, Ref, Values2)
+    end.
 
 %% internal
 handle_login(#oraclient{socket=Socket, env=Env, sdu=Length, timeouts=Touts} = State) ->
@@ -140,7 +152,8 @@ handle_login(#oraclient{socket=Socket, env=Env, sdu=Length, timeouts=Touts} = St
             {ok, State2} = send_req(login, State#oraclient{socket=Socket2}),
             handle_login(State2);
         {ok, ?TNS_ACCEPT, <<_Ver:16,_Opts:16,Sdu:16,_Rest/bits>>} ->
-            Task = spawn(fun() -> loop(0) end),
+            LoopOwner = self(),
+            Task = spawn(fun() -> loop(LoopOwner, 0) end),
             {ok, State2} = send_req(pro, State#oraclient{seq=Task,sdu=Sdu}),
             handle_login(State2);
         {ok, ?TNS_MARKER, _Data} ->
@@ -164,7 +177,8 @@ handle_token(<<Token, Data/binary>>, State) ->
                     send_req(auth, State#oraclient{req=Request});
                 {?TTI_AUTH, Resp, Ver, SessId} ->
                     #oraclient{auth = KeyConn} = State,
-                    Cursors = spawn(fun() -> loop([]) end),
+                    LoopOwner = self(),
+                    Cursors = spawn(fun() -> loop(LoopOwner,[]) end),
                     case jamdb_oracle_crypt:validate(#logon{auth=Resp, key=KeyConn}) of
                         ok -> State#oraclient{conn_state=connected,auth=SessId,server=Ver,cursors=Cursors};
                         error -> handle_error(remote, Resp, State)
