@@ -276,7 +276,7 @@ handle_resp(Acc, #oraclient{socket=Socket, sdu=Length, timeouts=Touts} = State) 
     end.
 
 handle_resp(Data, Acc, #oraclient{type=Type, cursors=Cursors} = State) ->
-    case ?DECODER:decode_two_task(Data, Acc) of
+    case decode_resp(Data, Acc, State) of
         {0, _RowNumber, Cursor, {LCursor, RowFormat}, []} when Type =/= change, RowFormat =/= [] ->
             Type2 = if LCursor =:= Cursor -> Type; true -> cursor end,
             {ok, State2} = send_req(fetch, State, {Cursor, RowFormat}),
@@ -310,6 +310,21 @@ handle_resp(Data, Acc, #oraclient{type=Type, cursors=Cursors} = State) ->
             handle_req(fob, State, Acc);
         {error, Reason} ->
             handle_error(remote, Reason, State)
+    end.
+
+%% Packet sizes do not tell whether a response continues, so a response that fails to decode
+%% may simply be incomplete: read the next packet and decode again.
+decode_resp(Data, Acc, #oraclient{socket=Socket, sdu=Length, timeouts=Touts} = State) ->
+    try
+        ?DECODER:decode_two_task(Data, Acc)
+    catch
+        error:Reason:Stacktrace ->
+            case recv(Socket, Length, Touts) of
+                {ok, ?TNS_DATA, More} ->
+                    decode_resp(<<Data/binary, More/binary>>, Acc, State);
+                _ ->
+                    erlang:raise(error, Reason, Stacktrace)
+            end
     end.
 
 get_result(cursor, 0, _RowNumber, _RowFormat, _Rows) ->
@@ -431,6 +446,13 @@ recv(read_timeout, Socket, Length, {_Tout, ReadTout} = Touts, Acc, Data) ->
             {ok, ?TNS_DATA, Data};
         {error, Reason} ->
             {error, socket, Reason}
+    end;
+recv(partial, Socket, Length, {Tout, _ReadTout} = Touts, Acc, Data) ->
+    case sock_recv(Socket, 0, Tout) of
+        {ok, NetworkData} ->
+            recv(Socket, Length, Touts, <<Acc/bits, NetworkData/bits>>, Data);
+        {error, Reason} ->
+            {error, socket, Reason}
     end.
 
 recv(Socket, Length, Touts, Acc, Data) ->
@@ -446,5 +468,5 @@ recv(Socket, Length, Touts, Acc, Data) ->
         {more, _Type, PacketBody, Rest} ->
             recv(Socket, Length, Touts, Rest, <<Data/bits, PacketBody/bits>>);
         {error, more} ->
-            recv(read_timeout, Socket, Length, Touts, Acc, Data)
+            recv(partial, Socket, Length, Touts, Acc, Data)
     end.
